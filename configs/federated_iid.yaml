@@ -1,0 +1,4 @@
+federated:
+  num_clients: 10
+partition:
+  type: iid

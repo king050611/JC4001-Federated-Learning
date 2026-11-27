@@ -1,0 +1,49 @@
+project:
+  name: federated-learning-mnist
+  seed: 42
+  device: auto
+
+data:
+  name: MNIST
+  root: data/raw
+  download: true
+  validation_ratio: 0.1
+  num_workers: 0
+  normalize: true
+  normalization_mean: 0.1307
+  normalization_std: 0.3081
+
+model:
+  name: mlp
+  input_size: 784
+  hidden_sizes: [200, 200]
+  num_classes: 10
+
+training:
+  batch_size: 64
+  learning_rate: 0.01
+  optimizer: sgd
+  momentum: 0.0
+  centralized_epochs: 20
+
+federated:
+  num_clients: 10
+  client_fraction: 1.0
+  communication_rounds: 30
+  local_epochs: 1
+  aggregation: fedavg
+
+partition:
+  type: iid
+  shards_per_client: 2
+
+evaluation:
+  target_accuracy: 0.95
+  evaluate_every: 1
+
+output:
+  root: results
+  save_metrics: true
+  save_checkpoint: true
+  save_config: true
+  save_logs: true
