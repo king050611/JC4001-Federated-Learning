@@ -1,154 +1,119 @@
-"""Command-line entry point for Step 1 development checks."""
+"""Run the JC4001 Step 1 checks."""
 
 import argparse
-from datetime import datetime, timezone
-from importlib import import_module
+from dataclasses import replace
+import logging
 from pathlib import Path
 import platform
-import subprocess
-import sys
+import random
 import tempfile
 
-ACTIVE_MODES = ("check", "inspect-data", "inspect-model", "smoke-test")
-LATER_MODES = ("centralized", "federated", "experiment", "compare")
-DEPENDENCIES = ("torch", "torchvision", "numpy", "pandas", "matplotlib", "yaml", "pytest")
+from config import Config, PROJECT_ROOT
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="JC4001 Federated Learning on MNIST")
-    parser.add_argument("--mode", default="check", choices=ACTIVE_MODES + LATER_MODES)
-    parser.add_argument("--config", type=Path, help="Experiment YAML overlay")
-    parser.add_argument("--seed", type=int)
+    parser = argparse.ArgumentParser(description="JC4001 Federated Learning on MNIST v2.0")
+    parser.add_argument("--mode", default="check", choices=("check", "centralized", "federated", "experiment"))
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"))
+    parser.add_argument("--seed", type=int)
     parser.add_argument("--batch-size", type=int)
-    parser.add_argument("--num-clients", type=int)
-    parser.add_argument("--data-root", type=Path)
-    parser.add_argument("--output-root", type=Path)
+    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--results-dir", type=Path)
     parser.add_argument("--download", action=argparse.BooleanOptionalAction, default=None)
-    parser.add_argument("--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO")
     return parser.parse_args(argv)
 
 
-def _overrides(args):
-    overrides = {}
-    for section, key, value in (
-        ("project", "seed", args.seed),
-        ("project", "device", args.device),
-        ("data", "root", str(args.data_root) if args.data_root is not None else None),
-        ("data", "download", args.download),
-        ("training", "batch_size", args.batch_size),
-        ("federated", "num_clients", args.num_clients),
-        ("output", "root", str(args.output_root) if args.output_root is not None else None),
-    ):
-        if value is not None:
-            overrides.setdefault(section, {})[key] = value
-    return overrides
-
-
-def _git_commit(root):
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, timeout=3,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return result.stdout.strip() if result.returncode == 0 else None
-
-
-def _execute(args, config, device, run_dir, logger):
+def check(config: Config):
+    import numpy as np
     import torch
 
-    from src.utils.config import project_path
-    from src.utils.verification import check_checkpoint, check_dataset, check_model
+    from src.dataset import create_dataloader, inspect_dataset, load_mnist, split_train_validation
+    from src.model import MNISTMLP
 
-    details = {}
-    if args.mode == "check":
-        for dependency in DEPENDENCIES:
-            module = import_module(dependency)
-            details[dependency] = module.__version__
-        data_root = project_path(config["data"]["root"])
-        if config["data"]["download"]:
-            data_root.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryFile(dir=data_root):
-                pass
-        elif not data_root.is_dir():
-            raise ValueError(f"Data directory does not exist: {data_root}")
-        details.update(data_root=str(data_root), output_root=str(run_dir.parent.parent),
-                       cuda_available=torch.cuda.is_available())
-        logger.info("Environment check PASS: %s", details)
-        logger.info("Available modes: %s", ", ".join(ACTIVE_MODES))
-    else:
-        batch = None
-        if args.mode in ("inspect-data", "smoke-test"):
-            details["data"], batch = check_dataset(config)
-            logger.info("Dataset validation PASS: %s", details["data"])
-        if args.mode in ("inspect-model", "smoke-test"):
-            details["model"], model = check_model(config, device, batch)
-            logger.info("Forward pass PASS: %s", details["model"])
-            if args.mode == "smoke-test":
-                if config["output"]["save_checkpoint"]:
-                    check_checkpoint(run_dir / "smoke_checkpoint.pt", model, config)
-                else:
-                    with tempfile.TemporaryDirectory(dir=run_dir) as temporary:
-                        check_checkpoint(Path(temporary) / "checkpoint.pt", model, config)
-                logger.info("Checkpoint round-trip PASS")
-    return details
+    cuda_available = torch.cuda.is_available()
+    if config.device == "cuda" and not cuda_available:
+        raise ValueError("CUDA requested but unavailable. Use --device cpu or auto.")
+    device = config.device
+    if device == "auto":
+        device = "cuda" if cuda_available else "cpu"
+
+    random.seed(config.seed)
+    np.random.seed(config.seed)
+    torch.manual_seed(config.seed)
+
+    data_dir = PROJECT_ROOT / config.data_dir
+    results_dir = PROJECT_ROOT / config.results_dir
+    data_dir.mkdir(parents=True, exist_ok=True)
+    for directory in ("metrics", "figures", "models"):
+        (results_dir / directory).mkdir(parents=True, exist_ok=True)
+
+    logging.info("JC4001 Federated Learning on MNIST v2.0")
+    logging.info("Environment PASS | Python %s | PyTorch %s | Device %s",
+                 platform.python_version(), torch.__version__, device)
+    logging.info("Configuration PASS | %s", config)
+
+    official_train, test = load_mnist(data_dir, download=config.download)
+    if (len(official_train), len(test)) != (60_000, 10_000):
+        raise ValueError("Expected official MNIST splits of 60,000 and 10,000 samples")
+    train, validation = split_train_validation(official_train, config.validation_ratio, config.seed)
+
+    official_info, test_info = map(inspect_dataset, (official_train, test))
+    if any(info["image_shape"] != [1, 28, 28] for info in (official_info, test_info)):
+        raise ValueError("Expected MNIST image shape [1, 28, 28]")
+    if not all(official_info["label_counts"]) or not all(test_info["label_counts"]):
+        raise ValueError("Expected all ten classes in both official MNIST splits")
+
+    loader = create_dataloader(train, config.batch_size, seed=config.seed)
+    images, labels = next(iter(loader))
+    batch = min(config.batch_size, len(train))
+    if (images.shape != (batch, 1, 28, 28) or images.dtype != torch.float32
+            or not torch.isfinite(images).all() or labels.shape != (batch,)
+            or labels.dtype != torch.long or ((labels < 0) | (labels > 9)).any()):
+        raise ValueError("DataLoader returned an invalid MNIST batch")
+    logging.info("Dataset PASS | MNIST original/train/validation/test %d/%d/%d/%d | Image %s | Classes %d",
+                 len(official_train), len(train), len(validation), len(test), official_info["image_shape"],
+                 len(official_info["label_counts"]))
+    logging.info("DataLoader PASS | Batch %s", list(images.shape))
+
+    model = MNISTMLP().to(device).eval()
+    parameters = sum(parameter.numel() for parameter in model.parameters())
+    with torch.inference_mode():
+        logits = model(images.to(device))
+        if parameters != 199_210 or logits.shape != (batch, 10) or not torch.isfinite(logits).all():
+            raise ValueError("Unexpected parameter count or invalid model output")
+        loss = torch.nn.functional.cross_entropy(logits, labels.to(device))
+        if not torch.isfinite(loss):
+            raise ValueError("Cross-entropy loss is not finite")
+    logging.info("Forward PASS | Parameters %d | Output %s", parameters, list(logits.shape))
+    logging.info("CrossEntropyLoss PASS | %.6f", loss.item())
+
+    with tempfile.TemporaryDirectory(prefix="check-", dir=results_dir / "models") as directory:
+        checkpoint = Path(directory) / "model.pt"
+        torch.save(model.state_dict(), checkpoint)
+        restored = MNISTMLP()
+        restored.load_state_dict(torch.load(checkpoint, map_location="cpu", weights_only=True))
+        restored_state = restored.state_dict()
+        if any(not torch.equal(value.cpu(), restored_state[name]) for name, value in model.state_dict().items()):
+            raise ValueError("Checkpoint reload changed model parameters")
+    logging.info("Checkpoint PASS | Reloaded parameters match")
 
 
 def main(argv=None):
     args = parse_args(argv)
-    if args.mode in LATER_MODES:
-        print(f"TODO: {args.mode} is planned for a later development step.", file=sys.stderr)
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    if args.mode != "check":
+        logging.error("%s is not implemented in Step 1.", args.mode)
         return 2
 
-    logger = None
+    overrides = {field: value for field, value in vars(args).items() if field != "mode" and value is not None}
     try:
-        import torch
-
-        from src.utils.config import PROJECT_ROOT, load_config, project_path
-        from src.utils.device import resolve_device
-        from src.utils.logger import configure_logging
-        from src.utils.seed import set_seed
-        from src.utils.storage import create_run_directory, save_config, save_json
-
-        config = load_config(args.config, _overrides(args))
-        output = config["output"]
-        seed = config["project"]["seed"]
-        device = resolve_device(config["project"]["device"])
-        set_seed(seed)
-        run_dir = create_run_directory(project_path(output["root"]), args.mode, seed)
-        logger = configure_logging(run_dir / "run.log" if output["save_logs"] else None, args.log_level)
-        metadata = {
-            "run_id": run_dir.name,
-            "mode": args.mode,
-            "started_at": datetime.now(timezone.utc).isoformat(),
-            "python": platform.python_version(),
-            "pytorch": torch.__version__,
-            "seed": seed,
-            "device": str(device),
-            "git_commit": _git_commit(PROJECT_ROOT),
-        }
-        logger.info("JC4001 Federated Learning on MNIST | Python %s | Device %s",
-                    metadata["python"], device)
-        try:
-            if output["save_config"]:
-                save_config(run_dir / "config.yaml", config)
-            details = _execute(args, config, device, run_dir, logger)
-            if output["save_metrics"]:
-                save_json(run_dir / "verification.json", details)
-        except Exception as exc:
-            save_json(run_dir / "metadata.json", {**metadata, "status": "failed", "error": str(exc)})
-            raise
-        save_json(run_dir / "metadata.json", {**metadata, "status": "passed"})
-        logger.info("%s PASS | Results: %s", args.mode, run_dir)
-    except Exception as exc:
-        if logger is not None:
-            logger.error("%s FAIL: %s", args.mode, exc, exc_info=args.log_level == "DEBUG")
-        else:
-            print(f"{args.mode} FAIL: {exc}", file=sys.stderr)
+        check(replace(Config(), **overrides))
+    except (OSError, RuntimeError, ValueError, ImportError) as exc:
+        logging.error("Step 1 FAIL | %s", exc)
         return 1
+    logging.info("Step 1 PASS | Training and formal experiments are planned for later steps.")
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

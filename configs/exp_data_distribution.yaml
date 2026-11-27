@@ -1,6 +1,0 @@
-# Pair with federated_iid.yaml for the distribution comparison.
-federated:
-  num_clients: 10
-partition:
-  type: non-iid
-  shards_per_client: 2

@@ -1,5 +1,0 @@
-# Baseline for the sweep. Override num_clients with 5, 10, or 20.
-federated:
-  num_clients: 10
-partition:
-  type: iid

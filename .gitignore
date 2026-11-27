@@ -6,7 +6,7 @@ __pycache__/
 .idea/
 .vscode/
 .env
-data/raw/
+data/
 results/
 *.pt
 *.pth

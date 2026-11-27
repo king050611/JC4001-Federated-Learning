@@ -1,5 +1,0 @@
-federated:
-  num_clients: 10
-partition:
-  type: non-iid
-  shards_per_client: 2
